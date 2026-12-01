@@ -1,6 +1,6 @@
 {
   "name": "@peanut-admin/web-workspace",
-  "version": "5.1.2",
+  "version": "5.1.3",
   "private": true,
   "description": "Peanut Admin reusable web client, framework adapters, UI, and test tooling",
   "license": "Apache-2.0",
