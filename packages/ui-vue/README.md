@@ -77,6 +77,9 @@ The default key is the complete `fullPath`. With route metadata
 the complete navigation URL. `tabFromRoute` stores this identity in `key`.
 Hosts must use the same key for deduplication, active state, caching, reload and
 close, and update an existing tab's navigation URL when its key is reused.
+The title uses `meta.locale`, then `meta.title`, then the route name. Hosts
+translate locale keys and may project the authorized menu's display name without
+changing tab identity or its navigation URL.
 Choose this metadata for singleton pages; leave it unset for separate parameter
 workspaces. The helper does not manage a router, cache, store or persistence.
 
@@ -157,6 +160,20 @@ For example, host CSS can consume the same semantics:
 }
 .pa-shell__main { padding: var(--pa-shell-spacing); }
 ```
+
+## Optional host components
+
+The `@peanut-admin/ui-vue/overrides` entry exports four optional component keys
+through `ADMIN_SHELL_OVERRIDE_SLOTS`. Each defaults to `null` and uses contract
+version `1.0.0`. The application shell reads and renders them at its own mount
+points.
+
+| Export | Host mount point |
+| --- | --- |
+| `LOGIN_EXTRA_OVERRIDE_KEY` | Login additions |
+| `NAVBAR_ACTIONS_OVERRIDE_KEY` | Navigation bar actions |
+| `WORKBENCH_EXTRA_OVERRIDE_KEY` | Workbench additions |
+| `FOOTER_OVERRIDE_KEY` | Footer component |
 
 ## Default and application composition
 

@@ -1,3 +1,5 @@
+import { createSingleFlight, raceAbortSignal } from './concurrency.js';
+
 export {
   createSessionRecovery,
   createSessionFetch,
@@ -50,6 +52,8 @@ export interface ClientRequest<TData = unknown> {
   /** Disables bearer injection and unauthorized-session cleanup. */
   readonly auth?: boolean;
   readonly signal?: AbortSignal;
+  /** Explicit caller-owned identity for deduplicating equivalent writes. */
+  readonly dedupeKey?: string;
 }
 
 export interface ClientTransportRequest<TData = unknown> {
@@ -110,6 +114,7 @@ export type ClientRequestErrorKind =
 export class ClientRequestError extends Error {
   readonly kind: ClientRequestErrorKind;
   readonly code: string;
+  traceId?: string;
 
   constructor(kind: ClientRequestErrorKind, code: string, message: string) {
     super(message);
@@ -350,6 +355,82 @@ const requestHeaders = (
   return result;
 };
 
+export const clientHeadersToRecord = (
+  headers: ClientHeaders
+): Record<string, string> => {
+  const result: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    result[key] = value;
+  });
+  return result;
+};
+
+export interface PeanutEnvelopeDecoderOptions {
+  readonly successCode?: number;
+  readonly unauthorizedCodes?: readonly number[];
+  readonly invalidResponseMessage?: string;
+}
+
+export const createPeanutEnvelopeDecoder = (
+  options: PeanutEnvelopeDecoderOptions = {}
+): ClientDecoder => {
+  const successCode = options.successCode ?? 0;
+  const unauthorizedSet = new Set(options.unauthorizedCodes ?? [401, 40100]);
+  const invalidMessage =
+    options.invalidResponseMessage ?? 'Invalid server response.';
+
+  return (raw: unknown): ClientDecodeResult => {
+    if (!isRecord(raw)) {
+      return {
+        kind: 'business',
+        code: 'INVALID_RESPONSE',
+        message: invalidMessage,
+      };
+    }
+    const rawCode = raw.code;
+    const numericCode =
+      typeof rawCode === 'number'
+        ? rawCode
+        : typeof rawCode === 'string' && rawCode.trim() !== ''
+          ? Number(rawCode)
+          : Number.NaN;
+    const codeStr =
+      typeof rawCode === 'string' && rawCode.trim() !== ''
+        ? rawCode.trim()
+        : Number.isFinite(numericCode)
+          ? String(numericCode)
+          : undefined;
+    const msg =
+      typeof raw.msg === 'string'
+        ? raw.msg
+        : typeof raw.message === 'string'
+          ? raw.message
+          : undefined;
+
+    if (numericCode === successCode) {
+      return {
+        kind: 'success',
+        data: 'data' in raw ? raw.data : raw,
+      };
+    }
+    if (
+      (Number.isFinite(numericCode) && unauthorizedSet.has(numericCode)) ||
+      codeStr === 'UNAUTHORIZED'
+    ) {
+      return {
+        kind: 'unauthorized',
+        ...(codeStr !== undefined ? { code: codeStr } : {}),
+        ...(msg !== undefined ? { message: msg } : {}),
+      };
+    }
+    return {
+      kind: 'business',
+      ...(codeStr !== undefined ? { code: codeStr } : {}),
+      ...(msg !== undefined ? { message: msg } : {}),
+    };
+  };
+};
+
 export const clientAbortError = (): Error => {
   const error = new Error('The request was aborted.');
   error.name = 'AbortError';
@@ -362,30 +443,7 @@ const isAbortError = (error: unknown): boolean =>
 const awaitWithSignal = async <T>(
   value: Promise<T>,
   signal?: AbortSignal
-): Promise<T> => {
-  if (signal === undefined) return value;
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => {
-      cleanup();
-      reject(clientAbortError());
-    };
-    const cleanup = () => signal.removeEventListener('abort', abort);
-    signal.addEventListener('abort', abort, { once: true });
-    if (signal.aborted) abort();
-    value.then(
-      (result) => {
-        cleanup();
-        if (signal.aborted) reject(clientAbortError());
-        else resolve(result);
-      },
-      (error) => {
-        cleanup();
-        if (signal.aborted) reject(clientAbortError());
-        else reject(error);
-      }
-    );
-  });
-};
+): Promise<T> => raceAbortSignal(value, signal, () => clientAbortError());
 
 /**
  * Centralizes bearer injection, response decoding and request error hooks.
@@ -393,41 +451,33 @@ const awaitWithSignal = async <T>(
 export const createClient = <TRequestData = unknown>(
   options: ClientOptions<TRequestData>
 ): Client<TRequestData> => {
-  const unauthorizedHandling = new Map<string | null, Promise<void>>();
+  const unauthorizedFlight = createSingleFlight<void>();
 
   const invokeUnauthorized = async (
     error: ClientRequestError,
     requestToken: string | null
   ): Promise<void> => {
-    const identityKey = requestToken;
-    let handling = unauthorizedHandling.get(identityKey);
-    if (handling === undefined) {
-      handling = (async () => {
-        try {
-          if ((options.session.accessToken() || null) !== requestToken) return;
-          await options.session.clear(requestToken);
-          const tokenAfterClear = options.session.accessToken() || null;
-          if (tokenAfterClear !== null && tokenAfterClear !== requestToken)
-            return;
-        } catch {
-          throw new ClientRequestError(
-            'session',
-            'CLIENT_SESSION_CLEAR_ERROR',
-            'The client session could not be cleared.'
-          );
-        }
-        try {
-          await options.hooks?.unauthorized?.(error);
-        } catch {
-          // Hook failures cannot turn an unauthorized response into success.
-        }
-      })().finally(() => {
-        unauthorizedHandling.delete(identityKey);
-      });
-      unauthorizedHandling.set(identityKey, handling);
-    }
-
-    await handling;
+    const identityKey = requestToken === null ? '\0null' : `token:${requestToken}`;
+    await unauthorizedFlight.run(identityKey, async () => {
+      try {
+        if ((options.session.accessToken() || null) !== requestToken) return;
+        await options.session.clear(requestToken);
+        const tokenAfterClear = options.session.accessToken() || null;
+        if (tokenAfterClear !== null && tokenAfterClear !== requestToken)
+          return;
+      } catch {
+        throw new ClientRequestError(
+          'session',
+          'CLIENT_SESSION_CLEAR_ERROR',
+          'The client session could not be cleared.'
+        );
+      }
+      try {
+        await options.hooks?.unauthorized?.(error);
+      } catch {
+        // Hook failures cannot turn an unauthorized response into success.
+      }
+    });
   };
 
   const isRequestSessionCurrent = (requestToken: string | null): boolean => {
@@ -438,7 +488,7 @@ export const createClient = <TRequestData = unknown>(
     }
   };
 
-  const request = async <TData = unknown>(
+  const performRequest = async <TData = unknown>(
     input: ClientRequest<TRequestData>
   ): Promise<TData> => {
     if (input.signal?.aborted) throw clientAbortError();
@@ -535,6 +585,9 @@ export const createClient = <TRequestData = unknown>(
         decoded.code,
         decoded.message
       );
+      const responseHeaders = isRecord(response) && 'headers' in response ? response.headers : undefined;
+      if (responseHeaders && typeof (responseHeaders as ClientHeaders).get === 'function') error.traceId = (responseHeaders as ClientHeaders).get('X-Request-Id') ?? undefined;
+      error.traceId ??= headers.get('X-Request-Id') ?? undefined;
       if (input.auth !== false) {
         await invokeUnauthorized(error, requestToken);
       }
@@ -546,6 +599,9 @@ export const createClient = <TRequestData = unknown>(
       decoded.code,
       decoded.message
     );
+    const responseHeaders = isRecord(response) && 'headers' in response ? response.headers : undefined;
+    if (responseHeaders && typeof (responseHeaders as ClientHeaders).get === 'function') error.traceId = (responseHeaders as ClientHeaders).get('X-Request-Id') ?? undefined;
+    error.traceId ??= headers.get('X-Request-Id') ?? undefined;
     try {
       await options.hooks?.businessError?.(error);
     } catch {
@@ -554,9 +610,89 @@ export const createClient = <TRequestData = unknown>(
     throw error;
   };
 
+  const writes = new Map<string, { controller: AbortController; promise: Promise<unknown>; users: number }>();
+  const request = async <TData = unknown>(input: ClientRequest<TRequestData>): Promise<TData> => {
+    const method = input.method ?? 'GET';
+    if (!input.dedupeKey || ['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+      try {
+        return await performRequest<TData>(input);
+      } catch (error) {
+        if (error instanceof ClientRequestError && !error.traceId) {
+          try {
+            error.traceId = requestHeaders(input.headers).get('X-Request-Id') ?? undefined;
+          } catch { /* invalid header already reported */ }
+        }
+        throw error;
+      }
+    }
+    if (input.signal?.aborted) throw clientAbortError();
+    let key: string;
+    try {
+      const inspect = (value: unknown, seen = new Set<object>()): void => {
+        if (value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return;
+        if (typeof value !== 'object' || seen.has(value) || (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype)) throw new Error('not JSON data');
+        seen.add(value);
+        for (const child of Object.values(value)) inspect(child, seen);
+        seen.delete(value);
+      };
+      if (input.data !== undefined) inspect(input.data);
+      key = JSON.stringify([
+        input.dedupeKey, method, input.path, input.data,
+        clientHeadersToRecord(requestHeaders(input.headers)),
+        input.auth === false ? null : options.session.accessToken(),
+      ]);
+    } catch { return performRequest<TData>(input); }
+    let entry = writes.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      const promise = performRequest<TData>({ ...input, signal: controller.signal });
+      entry = { controller, promise, users: 0 };
+      writes.set(key, entry);
+      const active = entry;
+      const remove = () => { if (writes.get(key) === active) writes.delete(key); };
+      void promise.then(remove, remove);
+    }
+    entry.users++;
+    try {
+      return await raceAbortSignal(entry.promise as Promise<TData>, input.signal, clientAbortError);
+    } finally {
+      if (--entry.users === 0 && writes.get(key) === entry) {
+        writes.delete(key);
+        entry.controller.abort();
+      }
+    }
+  };
   return { request };
 };
 
 export type ClientResult<TData = unknown> = ClientDecodeResult<TData>;
 export type ClientRequestResult<TData = unknown> = Promise<TData>;
 export type ClientHook = (error: ClientRequestError) => void | Promise<void>;
+export {
+  createRevisionedRequestCache,
+  createSingleFlight,
+  fetchAllPagesConcurrently,
+  raceAbortSignal,
+} from './concurrency.js';
+export type {
+  AbortableSignal,
+  ConcurrentPageResult,
+  FetchAllPagesOptions,
+  FetchAllPagesOutcome,
+  RevisionedRequestCache,
+  RevisionedRequestCacheOptions,
+  SingleFlight,
+} from './concurrency.js';
+export { createAbortScope, downloadBlob, downloadFilename } from './download.js';
+export type { DownloadBlobOptions } from './download.js';
+
+export { createSessionSync } from './session-sync.js';
+export type { SessionSyncEvent, SessionSyncType } from './session-sync.js';
+export {
+  newBrowserSessionIdentity,
+  readBrowserSession,
+  writeBrowserSession,
+} from './session-storage.js';
+export { formatRequestError } from './request-trace.js';
+export { createPlatformSession } from './platform-session.js';
+export type { PlatformSessionSnapshot } from './platform-session.js';
