@@ -165,12 +165,19 @@ export const fetchAllPagesConcurrently = async <TItem>(
       }
       nextPage += 1;
 
-      const page = await options.fetchPage(pageNo, pageSize);
+      let page: ConcurrentPageResult<TItem>;
+      try {
+        page = await options.fetchPage(pageNo, pageSize);
+      } catch (error) {
+        stopped = true;
+        throw error;
+      }
       if (isStopped()) {
         stopped = true;
         return;
       }
       if (options.validateTotalConsistency && page.total !== total) {
+        stopped = true;
         throw new Error(
           `CONCURRENT_PAGE_TOTAL_CHANGED: expected ${total}, got ${page.total} at page ${pageNo}`
         );
@@ -234,7 +241,7 @@ export const createRevisionedRequestCache = <T = unknown>(
   const maxEntries = Math.max(1, Math.floor(options.maxEntries ?? 256));
   const now = options.now ?? (() => Date.now());
   const entries = new Map<string, CacheEntry<T>>();
-  const singleFlight = createSingleFlight<T>();
+  const pending = new Map<string, { scopeKey: string; promise: Promise<T> }>();
 
   const compositeKey = (scopeKey: string, key: string): string =>
     `${scopeKey}\0${key}`;
@@ -280,24 +287,29 @@ export const createRevisionedRequestCache = <T = unknown>(
         return cached;
       }
       const fullKey = compositeKey(scopeKey, key);
-      return singleFlight.run(fullKey, async () => {
-        const rechecked = readValid<TResult>(scopeKey, key);
-        if (rechecked !== undefined) {
-          return rechecked;
-        }
-        const value = await loader();
-        if (ttlMs > 0) {
-          evictIfNeeded();
-          entries.set(fullKey, {
-            scopeKey,
-            value,
-            expiresAt: now() + ttlMs,
-          });
-        }
-        return value;
-      });
+      const active = pending.get(fullKey);
+      if (active) return active.promise as Promise<TResult>;
+
+      const promise = Promise.resolve()
+        .then(loader)
+        .then((value) => {
+          // An invalidated load may finish after its replacement.
+          if (ttlMs > 0 && pending.get(fullKey)?.promise === promise) {
+            evictIfNeeded();
+            entries.set(fullKey, { scopeKey, value, expiresAt: now() + ttlMs });
+          }
+          return value;
+        })
+        .finally(() => {
+          if (pending.get(fullKey)?.promise === promise) pending.delete(fullKey);
+        });
+      pending.set(fullKey, { scopeKey, promise });
+      return promise;
     },
     invalidateScope(scopeKey) {
+      for (const [k, load] of pending) {
+        if (load.scopeKey === scopeKey) pending.delete(k);
+      }
       for (const [k, entry] of entries) {
         if (entry.scopeKey === scopeKey) {
           entries.delete(k);
@@ -305,11 +317,13 @@ export const createRevisionedRequestCache = <T = unknown>(
       }
     },
     invalidateKey(scopeKey, key) {
-      entries.delete(compositeKey(scopeKey, key));
+      const fullKey = compositeKey(scopeKey, key);
+      entries.delete(fullKey);
+      pending.delete(fullKey);
     },
     clear() {
       entries.clear();
-      singleFlight.clear();
+      pending.clear();
     },
     size: () => entries.size,
   };

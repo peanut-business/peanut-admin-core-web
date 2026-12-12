@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   createBrowserRefreshCoordinator,
   disposeTenantState,
@@ -48,7 +48,7 @@ describe('createBrowserRefreshCoordinator', () => {
     }
   });
 
-  it('closes BroadcastChannel and removes listeners on dispose and tenant state disposal', async () => {
+  beforeEach(() => {
     Object.defineProperty(globalThis, 'BroadcastChannel', {
       value: FakeBroadcastChannel,
       configurable: true,
@@ -61,7 +61,26 @@ describe('createBrowserRefreshCoordinator', () => {
       configurable: true,
       writable: true,
     });
+  });
 
+  it('does not refresh a cleared scope after waiting for a broadcast', async () => {
+    const coordinator = createBrowserRefreshCoordinator();
+    let calls = 0;
+    const pending = coordinator.coordinate({
+      scope: 'tenant-1',
+      failedToken: 'old',
+      getAccessToken: () => 'old',
+      refresh: async () => {
+        calls += 1;
+        return 'stale';
+      },
+    });
+    coordinator.clearScope?.('tenant-1');
+    expect(await pending).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it('closes BroadcastChannel and removes listeners on dispose and tenant state disposal', async () => {
     const coordinator = createBrowserRefreshCoordinator({
       tenantDisposerKey: 'test-refresh-coordinator',
     });

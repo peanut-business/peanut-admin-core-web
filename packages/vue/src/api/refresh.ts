@@ -126,6 +126,7 @@ export const createBrowserRefreshCoordinator = (
         return await navigator.locks.request(
           `peanut-admin:refresh:${attempt.scope}`,
           async () => {
+            if (states.get(attempt.scope) !== state) return null;
             const current = attempt.getAccessToken();
             if (current !== null && current !== attempt.failedToken)
               return current;
@@ -140,6 +141,7 @@ export const createBrowserRefreshCoordinator = (
               type: 'token-request',
             } satisfies RefreshMessage);
             await waitForBroadcast();
+            if (states.get(attempt.scope) !== state) return null;
             const afterRequest = attempt.getAccessToken();
             if (afterRequest !== null && afterRequest !== attempt.failedToken)
               return afterRequest;
@@ -151,6 +153,7 @@ export const createBrowserRefreshCoordinator = (
             }
 
             const token = await attempt.refresh();
+            if (states.get(attempt.scope) !== state) return null;
             if (token !== null && token !== '') {
               state.latestToken = token;
               state.channel.postMessage({
