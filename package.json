@@ -32,5 +32,10 @@
     "test:tooling": "node --test scripts/tests/*.test.mjs",
     "pack:candidates": "node scripts/release-identity.mjs pack",
     "verify:a1": "node scripts/verify-a1-packages.mjs"
+  },
+  "pnpm": {
+    "overrides": {
+      "cross-spawn@>=7.0.0 <7.1.1": "7.1.2"
+    }
   }
 }
