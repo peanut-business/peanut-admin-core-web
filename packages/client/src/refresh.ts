@@ -19,9 +19,13 @@ export const createMemoryRefreshCoordinator = (): RefreshCoordinator => {
       if (current !== null && current !== attempt.failedToken) return current;
       let promise = pending.get(attempt.scope);
       if (promise === undefined) {
+        const isCurrent = () => pending.get(attempt.scope) === promise;
         promise = Promise.resolve()
-          .then(attempt.refresh)
-          .finally(() => pending.delete(attempt.scope));
+          .then(() => isCurrent() ? attempt.refresh() : null)
+          .then((token) => isCurrent() ? token : null)
+          .finally(() => {
+            if (isCurrent()) pending.delete(attempt.scope);
+          });
         pending.set(attempt.scope, promise);
       }
       return promise;

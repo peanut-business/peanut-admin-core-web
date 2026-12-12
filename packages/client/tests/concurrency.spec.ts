@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createMemoryRefreshCoordinator,
   createPeanutEnvelopeDecoder,
   createRevisionedRequestCache,
   createSingleFlight,
@@ -8,6 +9,64 @@ import {
 } from '../src/index.js';
 
 describe('concurrency helpers', () => {
+  it('keeps a replacement refresh in flight when a cleared attempt finishes', async () => {
+    const coordinator = createMemoryRefreshCoordinator();
+    const old = Promise.withResolvers<string>();
+    const next = Promise.withResolvers<string>();
+    let calls = 0;
+    const request = () => coordinator.coordinate({
+      scope: 'tenant',
+      failedToken: 'expired',
+      getAccessToken: () => 'expired',
+      refresh: () => ++calls === 1 ? old.promise : next.promise,
+    });
+    const first = request();
+    await Promise.resolve();
+    coordinator.clearScope?.('tenant');
+    const second = request();
+    old.resolve('old');
+    expect(await first).toBeNull();
+    const third = request();
+    next.resolve('fresh');
+    expect(await Promise.all([second, third])).toEqual(['fresh', 'fresh']);
+    expect(calls).toBe(2);
+  });
+
+  it.each(['key', 'scope', 'all'])('discards pending cache writes on %s invalidation', async (kind) => {
+    const cache = createRevisionedRequestCache<string>();
+    const old = Promise.withResolvers<string>();
+    const first = cache.getOrLoad('t1', 'menu', () => old.promise);
+    await Promise.resolve();
+    if (kind === 'key') cache.invalidateKey('t1', 'menu');
+    else if (kind === 'scope') cache.invalidateScope('t1');
+    else cache.clear();
+    const second = cache.getOrLoad('t1', 'menu', async () => 'fresh');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    old.resolve('stale');
+    expect(await first).toBe('stale');
+    expect(await second).toBe('fresh');
+    expect(cache.get('t1', 'menu')).toBe('fresh');
+  });
+
+  it('stops scheduling pages after a worker fails', async () => {
+    const requested: number[] = [];
+    const third = Promise.withResolvers<void>();
+    await expect(fetchAllPagesConcurrently({
+      pageSize: 1,
+      concurrency: 2,
+      fetchPage: async (page) => {
+        requested.push(page);
+        if (page === 2) throw new Error('failed');
+        if (page === 3) await third.promise;
+        return { items: [page], total: 10 };
+      },
+    })).rejects.toThrow('failed');
+    third.resolve();
+    await third.promise;
+    await Promise.resolve();
+    expect(requested).toEqual([1, 2, 3]);
+  });
+
   it('deduplicates concurrent single-flight calls and clears after settlement', async () => {
     const sf = createSingleFlight<number>();
     let calls = 0;
