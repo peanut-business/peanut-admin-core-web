@@ -1,5 +1,16 @@
-// @peanut-admin/client exports: formatRequestError.
-// The 5.x hosts use this source until their dependency locks adopt these exports.
+/** Fetch and Axios expose headers differently. A caller's request ID is not a response trace. */
+export function responseTraceId(headers: unknown): string | undefined {
+  if (!headers || typeof headers !== 'object') return undefined;
+  const read = (name: string): unknown =>
+    'get' in headers && typeof headers.get === 'function'
+      ? headers.get(name)
+      : Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
+  const id = read('X-Trace-Id') ?? read('X-Request-Id');
+  return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(id) && id.trim() === id
+    ? id
+    : undefined;
+}
+
 /** Only an HTTP response can supply a trace ID. Keep upstream 5xx text private. */
 export function formatRequestError(
   message: string,
@@ -7,14 +18,7 @@ export function formatRequestError(
 ): string {
   const safeMessage =
     response && response.status >= 500 ? '服务暂时不可用，请稍后重试' : message;
-  const traceId = Object.entries(response?.headers ?? {}).find(
-    ([name]) => name.toLowerCase() === 'x-trace-id'
-  )?.[1];
-  if (
-    typeof traceId !== 'string' ||
-    !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(traceId) ||
-    traceId.trim() !== traceId
-  )
-    return safeMessage;
+  const traceId = responseTraceId(response?.headers);
+  if (!traceId) return safeMessage;
   return `${safeMessage}（追踪 ID：${traceId}）`;
 }

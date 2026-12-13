@@ -1,4 +1,5 @@
 import { createSingleFlight, raceAbortSignal } from './concurrency.js';
+import { responseTraceId } from './request-trace.js';
 
 export {
   createSessionRecovery,
@@ -579,15 +580,14 @@ export const createClient = <TRequestData = unknown>(
     }
     if (decoded.kind === 'success') return decoded.data as TData;
 
+    const traceId = responseTraceId(isRecord(response) ? response.headers : undefined);
     if (decoded.kind === 'unauthorized') {
       const error = new ClientRequestError(
         'unauthorized',
         decoded.code,
         decoded.message
       );
-      const responseHeaders = isRecord(response) && 'headers' in response ? response.headers : undefined;
-      if (responseHeaders && typeof (responseHeaders as ClientHeaders).get === 'function') error.traceId = (responseHeaders as ClientHeaders).get('X-Request-Id') ?? undefined;
-      error.traceId ??= headers.get('X-Request-Id') ?? undefined;
+      error.traceId = traceId;
       if (input.auth !== false) {
         await invokeUnauthorized(error, requestToken);
       }
@@ -599,9 +599,7 @@ export const createClient = <TRequestData = unknown>(
       decoded.code,
       decoded.message
     );
-    const responseHeaders = isRecord(response) && 'headers' in response ? response.headers : undefined;
-    if (responseHeaders && typeof (responseHeaders as ClientHeaders).get === 'function') error.traceId = (responseHeaders as ClientHeaders).get('X-Request-Id') ?? undefined;
-    error.traceId ??= headers.get('X-Request-Id') ?? undefined;
+    error.traceId = traceId;
     try {
       await options.hooks?.businessError?.(error);
     } catch {
@@ -614,16 +612,7 @@ export const createClient = <TRequestData = unknown>(
   const request = async <TData = unknown>(input: ClientRequest<TRequestData>): Promise<TData> => {
     const method = input.method ?? 'GET';
     if (!input.dedupeKey || ['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-      try {
-        return await performRequest<TData>(input);
-      } catch (error) {
-        if (error instanceof ClientRequestError && !error.traceId) {
-          try {
-            error.traceId = requestHeaders(input.headers).get('X-Request-Id') ?? undefined;
-          } catch { /* invalid header already reported */ }
-        }
-        throw error;
-      }
+      return performRequest<TData>(input);
     }
     if (input.signal?.aborted) throw clientAbortError();
     let key: string;

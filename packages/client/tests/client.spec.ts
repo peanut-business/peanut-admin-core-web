@@ -37,6 +37,58 @@ describe('shared session recovery', () => {
     expect(h.invalidate).toHaveBeenCalledTimes(1);
   });
 
+  it('accepts a late successful write after a same-session refresh without resending it', async () => {
+    const h = host();
+    const transport = vi.fn(async () => {
+      await h.recovery.refresh(h.recovery.current());
+      return new Response('saved', { status: 201 });
+    });
+    const fetcher = createSessionFetch({
+      recovery: h.recovery, fetch: transport, isAllowedRequest: () => true,
+      isExpired: (response) => response.status === 401,
+    });
+    const result = await fetcher(new Request('https://example.test/api/items', { method: 'POST', body: 'item' }));
+    expect(await result.text()).toBe('saved');
+    expect(transport).toHaveBeenCalledOnce();
+    expect(h.invalidate).not.toHaveBeenCalled();
+  });
+
+  it.each(['switch', 'logout', 'grant', 'denied'])('rejects a stale response after %s', async (transition) => {
+    const h = host();
+    let granted = true;
+    const fetcher = createSessionFetch({
+      recovery: h.recovery, isAllowedRequest: () => granted,
+      isExpired: (response) => response.status === 401,
+      fetch: async () => {
+        if (transition === 'switch') h.switch();
+        else if (transition === 'logout') await h.recovery.invalidate(h.recovery.current());
+        else await h.recovery.refresh(h.recovery.current());
+        granted = transition !== 'grant';
+        return new Response(null, { status: transition === 'denied' ? 403 : 200 });
+      },
+    });
+    await expect(fetcher(new Request('https://example.test/items'))).rejects.toThrow('session has changed');
+  });
+
+  it('accepts a successful replay even when another tab rotates again', async () => {
+    let attempts = 0;
+    let token = 'initial';
+    const recovery = createSessionRecovery({
+      current: () => ({ generation: 1, token }), isRefreshable: () => true,
+      refresh: async () => (token = 'updated'), isRefreshRejected: () => false, invalidate: vi.fn(),
+    });
+    const fetcher = createSessionFetch({
+      recovery, isAllowedRequest: () => true, isExpired: (response) => response.status === 401,
+      fetch: async () => {
+        if (++attempts === 1) return new Response(null, { status: 401 });
+        token = 'latest';
+        return new Response('ok');
+      },
+    });
+    expect((await fetcher(new Request('https://example.test/items'))).ok).toBe(true);
+    expect(attempts).toBe(2);
+  });
+
   it('clears definitive refresh rejection, but preserves network failures and new logins', async () => {
     const h = host();
     h.refresh.mockRejectedValueOnce(new Error('network'));
@@ -122,6 +174,19 @@ const transportRequest = (
 };
 
 describe('client request state machine', () => {
+  it('uses a valid response trace before the request ID, never a caller supplied trace', async () => {
+    const client = createClient({
+      transport: async () => ({ headers: new Headers({ 'X-Request-Id': 'request-id', 'X-Trace-Id': 'trace-id' }) }),
+      session: session(), decoder: () => ({ kind: 'business', code: 'DENIED', message: 'Denied' }),
+    });
+    await expect(client.request({ path: '/items' })).rejects.toMatchObject({ traceId: 'trace-id' });
+    const noTrace = createClient({
+      transport: async () => ({ headers: { 'X-Request-Id': 'invalid id' } }),
+      session: session(), decoder: () => ({ kind: 'unauthorized' }),
+    });
+    await expect(noTrace.request({ path: '/items', headers: { 'X-Request-Id': 'caller' } }))
+      .rejects.toMatchObject({ kind: 'unauthorized', traceId: undefined });
+  });
   it('stops an aborted request before transport and rejects a late transport result', async () => {
     const preAborted = new AbortController();
     preAborted.abort();
