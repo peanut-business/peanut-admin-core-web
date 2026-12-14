@@ -3,6 +3,7 @@ import type { AbortableSignal } from './concurrency.js';
 import { createMemoryRefreshCoordinator } from './refresh.js';
 
 export interface SessionSnapshot {
+  /** Change on login, logout, identity or tenant switch. Keep stable only for bearer renewal. */
   readonly generation: number;
   readonly token: string | null;
 }
@@ -150,6 +151,17 @@ export function createSessionFetch(options: SessionFetchOptions) {
     if (token) headers.set('Authorization', `Bearer ${token}`);
     return new Request(request, { headers });
   };
+  // A successful write may arrive after a parallel renewal. Keep the result without
+  // replaying it. Authentication failures still require an exact credential match.
+  const assertResponse = (snapshot: SessionSnapshot, request: Request, response: Response) => {
+    const { recovery } = options;
+    const current = recovery.current();
+    if (current.generation !== snapshot.generation) throw changed();
+    if (current.token === snapshot.token) return;
+    if (!response.ok || !snapshot.token || !current.token ||
+        !recovery.isRefreshable(snapshot.token) || !recovery.isRefreshable(current.token) ||
+        !options.isAllowedRequest(request)) throw changed();
+  };
   return async (request: Request): Promise<Response> => {
     const { recovery } = options;
     if (!options.isAllowedRequest(request))
@@ -168,7 +180,7 @@ export function createSessionFetch(options: SessionFetchOptions) {
     const expired = await options.isExpired(response, request);
     checkSignal(request.signal);
     if (!expired) {
-      recovery.assertCurrent(snapshot);
+      assertResponse(snapshot, request, response);
       return response;
     }
     if (!recovery.isRefreshable(snapshot.token)) {
@@ -182,12 +194,13 @@ export function createSessionFetch(options: SessionFetchOptions) {
     if (replay === null) return response;
     const retried = await transport(authorized(replay, token));
     checkSignal(request.signal);
-    recovery.assertCurrent(snapshot, token);
     const stillExpired = await options.isExpired(retried, request);
     checkSignal(request.signal);
-    recovery.assertCurrent(snapshot, token);
-    if (stillExpired) await recovery.invalidate({ ...snapshot, token });
-    else recovery.assertCurrent(snapshot, token);
+    const retrySnapshot = { ...snapshot, token };
+    if (stillExpired) {
+      recovery.assertCurrent(retrySnapshot);
+      await recovery.invalidate(retrySnapshot);
+    } else assertResponse(retrySnapshot, request, retried);
     return retried;
   };
 }
