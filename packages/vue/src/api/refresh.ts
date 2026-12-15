@@ -7,27 +7,59 @@ export type { RefreshAttempt, RefreshCoordinator };
 interface RefreshMessage {
   type: 'token' | 'token-request';
   token?: string;
+  version?: number;
+  failedToken?: string;
+  minVersion?: number;
 }
 
 interface BrowserScopeState {
   channel: BroadcastChannel;
   listener: (event: MessageEvent<unknown>) => void;
   latestToken: string | null;
-  getters: Set<() => string | null>;
+  latestVersion: number;
+  rejectedTokens: Set<string>;
 }
+
+const MAX_REJECTED_TOKENS = 32;
+
+const rememberRejectedToken = (
+  state: BrowserScopeState,
+  token: string | null | undefined
+): void => {
+  if (token === undefined || token === null || token === '') return;
+  if (state.rejectedTokens.size >= MAX_REJECTED_TOKENS && !state.rejectedTokens.has(token)) {
+    const oldest = state.rejectedTokens.values().next().value;
+    if (oldest !== undefined) state.rejectedTokens.delete(oldest);
+  }
+  state.rejectedTokens.add(token);
+  if (state.latestToken === token) {
+    state.latestToken = null;
+  }
+};
 
 export interface BrowserRefreshCoordinatorOptions {
   /** Optional key used to auto-register cleanup with `registerTenantDisposer`. */
   tenantDisposerKey?: string;
 }
 
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
 const isRefreshMessage = (value: unknown): value is RefreshMessage => {
   if (typeof value !== 'object' || value === null || !('type' in value))
     return false;
-  const type = value.type;
-  if (type === 'token-request') return true;
+  const record = value as Record<string, unknown>;
+  if (record.type === 'token-request') {
+    return (
+      (record.failedToken === undefined || typeof record.failedToken === 'string') &&
+      (record.minVersion === undefined || isNonNegativeInt(record.minVersion))
+    );
+  }
   return (
-    type === 'token' && 'token' in value && typeof value.token === 'string'
+    record.type === 'token' &&
+    typeof record.token === 'string' &&
+    isNonNegativeInt(record.version) &&
+    record.version >= 1
   );
 };
 
@@ -47,7 +79,8 @@ export const createBrowserRefreshCoordinator = (
     state.channel.removeEventListener('message', state.listener);
     state.channel.close();
     state.latestToken = null;
-    state.getters.clear();
+    state.latestVersion = 0;
+    state.rejectedTokens.clear();
   };
 
   const stateFor = (scope: string): BrowserScopeState => {
@@ -59,30 +92,38 @@ export const createBrowserRefreshCoordinator = (
       channel,
       listener: () => {},
       latestToken: null,
-      getters: new Set(),
+      latestVersion: 0,
+      rejectedTokens: new Set(),
     };
     const listener = (event: MessageEvent<unknown>): void => {
       if (!isRefreshMessage(event.data)) return;
       if (event.data.type === 'token') {
-        state.latestToken = event.data.token ?? null;
+        const token = event.data.token ?? '';
+        const version = event.data.version ?? 0;
+        if (
+          token === '' ||
+          version <= state.latestVersion ||
+          state.rejectedTokens.has(token)
+        ) {
+          return;
+        }
+        state.latestToken = token;
+        state.latestVersion = version;
         return;
       }
-      if (state.latestToken !== null && state.latestToken !== '') {
+      rememberRejectedToken(state, event.data.failedToken);
+      const minVersion = event.data.minVersion ?? 0;
+      if (
+        state.latestToken !== null &&
+        state.latestToken !== '' &&
+        state.latestVersion > minVersion &&
+        !state.rejectedTokens.has(state.latestToken)
+      ) {
         state.channel.postMessage({
           type: 'token',
           token: state.latestToken,
+          version: state.latestVersion,
         } satisfies RefreshMessage);
-        return;
-      }
-      for (const getAccessToken of state.getters) {
-        const token = getAccessToken();
-        if (token !== null && token !== '') {
-          state.channel.postMessage({
-            type: 'token',
-            token,
-          } satisfies RefreshMessage);
-          return;
-        }
       }
     };
     state.listener = listener;
@@ -120,54 +161,50 @@ export const createBrowserRefreshCoordinator = (
     async coordinate(attempt) {
       if (!canCoordinateTabs) return fallback.coordinate(attempt);
       const state = stateFor(attempt.scope);
-      state.getters.add(attempt.getAccessToken);
 
-      try {
-        return await navigator.locks.request(
-          `peanut-admin:refresh:${attempt.scope}`,
-          async () => {
-            if (states.get(attempt.scope) !== state) return null;
-            const current = attempt.getAccessToken();
-            if (current !== null && current !== attempt.failedToken)
-              return current;
-            if (
-              state.latestToken !== null &&
-              state.latestToken !== attempt.failedToken
-            ) {
-              return state.latestToken;
-            }
+      return await navigator.locks.request(
+        `peanut-admin:refresh:${attempt.scope}`,
+        async () => {
+          if (states.get(attempt.scope) !== state) return null;
+          rememberRejectedToken(state, attempt.failedToken);
 
+          const isReusable = (candidate: string | null): candidate is string =>
+            candidate !== null &&
+            candidate !== '' &&
+            candidate !== attempt.failedToken &&
+            !state.rejectedTokens.has(candidate);
+
+          const current = attempt.getAccessToken();
+          if (isReusable(current)) return current;
+          if (isReusable(state.latestToken)) return state.latestToken;
+
+          state.channel.postMessage({
+            type: 'token-request',
+            failedToken: attempt.failedToken ?? undefined,
+            minVersion: state.latestVersion,
+          } satisfies RefreshMessage);
+          await waitForBroadcast();
+          if (states.get(attempt.scope) !== state) return null;
+          const afterRequest = attempt.getAccessToken();
+          if (isReusable(afterRequest)) return afterRequest;
+          if (isReusable(state.latestToken)) return state.latestToken;
+
+          const token = await attempt.refresh();
+          if (states.get(attempt.scope) !== state) return null;
+          if (token !== null && token !== '') {
+            state.latestVersion += 1;
+            state.latestToken = token;
+            state.rejectedTokens.delete(token);
             state.channel.postMessage({
-              type: 'token-request',
+              type: 'token',
+              token,
+              version: state.latestVersion,
             } satisfies RefreshMessage);
-            await waitForBroadcast();
-            if (states.get(attempt.scope) !== state) return null;
-            const afterRequest = attempt.getAccessToken();
-            if (afterRequest !== null && afterRequest !== attempt.failedToken)
-              return afterRequest;
-            if (
-              state.latestToken !== null &&
-              state.latestToken !== attempt.failedToken
-            ) {
-              return state.latestToken;
-            }
-
-            const token = await attempt.refresh();
-            if (states.get(attempt.scope) !== state) return null;
-            if (token !== null && token !== '') {
-              state.latestToken = token;
-              state.channel.postMessage({
-                type: 'token',
-                token,
-              } satisfies RefreshMessage);
-            }
-
-            return token;
           }
-        );
-      } finally {
-        state.getters.delete(attempt.getAccessToken);
-      }
+
+          return token;
+        }
+      );
     },
     clearScope(scope) {
       const state = states.get(scope);
