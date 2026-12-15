@@ -21,7 +21,14 @@ class FakeBroadcastChannel {
     this.listeners.delete(listener);
   }
 
-  postMessage(_data: unknown): void {}
+  postMessage(data: unknown): void {
+    for (const peer of FakeBroadcastChannel.instances) {
+      if (peer === this || peer.closed || peer.name !== this.name) continue;
+      for (const listener of peer.listeners) {
+        listener({ data } as MessageEvent<unknown>);
+      }
+    }
+  }
 
   close(): void {
     this.closed = true;
@@ -103,5 +110,57 @@ describe('createBrowserRefreshCoordinator', () => {
     expect(channel.listeners.size).toBe(0);
 
     coordinator.dispose?.();
+  });
+
+  it('ignores stale unrefreshed tokens from lagging tabs and runs refresh', async () => {
+    const tabA = createBrowserRefreshCoordinator();
+    const tabB = createBrowserRefreshCoordinator();
+
+    // Tab B initializes its channel with an older expired token_0 (never refreshed).
+    let tabBToken = 'token_0';
+    let tabBRefreshCalls = 0;
+    const initB = await tabB.coordinate({
+      scope: 'tenant-1',
+      failedToken: 'init_old',
+      getAccessToken: () => tabBToken,
+      refresh: async () => {
+        tabBRefreshCalls += 1;
+        return 'token_0';
+      },
+    });
+    expect(initB).toBe('token_0');
+    expect(tabBRefreshCalls).toBe(0);
+
+    // Tab A already has a newer token_1 that just expired; Tab B still holds token_0.
+    let tabARefreshCalls = 0;
+    const fresh = await tabA.coordinate({
+      scope: 'tenant-1',
+      failedToken: 'token_1',
+      getAccessToken: () => 'token_1',
+      refresh: async () => {
+        tabARefreshCalls += 1;
+        return 'token_2';
+      },
+    });
+
+    expect(fresh).toBe('token_2');
+    expect(tabARefreshCalls).toBe(1);
+
+    // After Tab A broadcasts token_2 (version 1), Tab B reuses token_2 without refreshing.
+    tabBToken = 'token_1';
+    const reused = await tabB.coordinate({
+      scope: 'tenant-1',
+      failedToken: 'token_1',
+      getAccessToken: () => tabBToken,
+      refresh: async () => {
+        tabBRefreshCalls += 1;
+        return 'token_3';
+      },
+    });
+    expect(reused).toBe('token_2');
+    expect(tabBRefreshCalls).toBe(0);
+
+    tabA.dispose?.();
+    tabB.dispose?.();
   });
 });
