@@ -5,7 +5,7 @@ import type {
 } from '@peanut-admin/vue';
 
 export const WEB_TESTING_PACKAGE = '@peanut-admin/testing' as const;
-export const WEB_TESTING_VERSION = '5.1.7' as const;
+export const WEB_TESTING_VERSION = '5.1.8' as const;
 
 export const mockTenantContext = (
   overrides: Partial<TenantContextData> = {}
