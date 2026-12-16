@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   createPlatformSession,
   formatRequestError,
+  readRequestProblem,
   newBrowserSessionIdentity,
   readBrowserSession,
   writeBrowserSession,
@@ -59,6 +60,22 @@ it('uses only valid response trace IDs and hides server error text', () => {
   expect(formatRequestError('Private server details', {
     status: 500, headers: { 'x-trace-id': 'invalid\n' },
   })).toBe('服务暂时不可用，请稍后重试');
+});
+
+it('localizes structured problems for HTTP errors and failed envelopes', () => {
+  const data = { code: 40900, msg: 'generic rejection', data: { error_code: 'CONFLICT' } };
+  const resolve = (code: string, fallback: string) => code === 'CONFLICT' ? '已冲突' : fallback;
+  for (const status of [200, 409]) {
+    const response = { status, data, headers: new Headers({ 'X-Trace-Id': 'maintenance-123' }) };
+    expect(readRequestProblem(response).errorCode).toBe('CONFLICT');
+    const message = formatRequestError('fallback', response, resolve);
+    expect(message).toBe('已冲突（追踪 ID：maintenance-123）');
+    expect(formatRequestError(message, response)).toBe(message);
+  }
+  expect(formatRequestError('fallback', {
+    status: 200, data: { code: 50000, msg: 'private detail' },
+    headers: { 'x-request-id': 'response-500' },
+  }, resolve)).toBe('服务暂时不可用，请稍后重试（追踪 ID：response-500）');
 });
 
 it('rotates a bearer within the current identity and rejects stale sessions', async () => {
